@@ -16,6 +16,49 @@ use std::io::SeekFrom;
 use std::mem::size_of;
 use td_shim_interface::metadata::*;
 use zeroize::Zeroize;
+use igvm::IgvmFile;
+use zerocopy::FromBytes;
+use zerocopy::Immutable;
+use zerocopy::IntoBytes;
+use zerocopy::KnownLayout;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("invalid parameter area index")]
+    InvalidParameterAreaIndex,
+}
+
+/// Measure adding a page to TD.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, IntoBytes, Immutable, KnownLayout, FromBytes)]
+pub struct TdxPageAdd {
+    /// MEM.PAGE.ADD
+    pub operation: [u8; 16],
+    /// Must be aligned to a page size boundary.
+    pub gpa: u64,
+    /// Reserved mbz.
+    pub mbz: [u8; 104],
+}
+
+const TDX_EXTEND_CHUNK_SIZE: usize = 256;
+
+/// Measure adding a chunk of data to TD.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, IntoBytes, Immutable, KnownLayout, FromBytes)]
+pub struct TdxMrExtend {
+    /// MR.EXTEND
+    pub operation: [u8; 16],
+    /// Aligned to a 256B boundary.
+    pub gpa: u64,
+    /// Reserved mbz.
+    pub mbz: [u8; 104],
+    /// Data to measure.
+    pub data: [u8; TDX_EXTEND_CHUNK_SIZE],
+}
+pub const DEFAULT_COMPATIBILITY_MASK: u32 = 0x1;
+const PAGE_SIZE_4K_USIZE: usize = igvm_defs::PAGE_SIZE_4K as usize;
+const SHA_384_OUTPUT_SIZE_BYTES: usize = 48;
 
 pub const SHA384_DIGEST_SIZE: usize = 0x30;
 
@@ -171,7 +214,7 @@ impl TdInfoStruct {
         packed_size
     }
 
-    pub fn build_mrtd(&mut self, raw_image_file: &mut File, image_size: u64) {
+    pub fn build_mrtd_tdvf(&mut self, raw_image_file: &mut File, image_size: u64) {
         let mut metadata_off: u32 = 0;
 
         raw_image_file
@@ -341,6 +384,170 @@ impl TdInfoStruct {
         }
         let hash = sha384hasher.finalize();
         self.mrtd.copy_from_slice(hash.as_slice());
+
+        println!(
+            "mrtd {}",
+            hash.iter()
+                .map(|b| format!("{:02x}", b))
+                .collect::<String>()
+        );
+    }
+
+    pub fn build_mrtd_igvm(&mut self, raw_image_file: &mut File, image_size: u64) {
+        
+        // Read the entire raw image file into memory
+        raw_image_file.seek(SeekFrom::Start(0)).unwrap();
+        let mut file_bytes = Vec::with_capacity(image_size as usize);
+        raw_image_file.read_to_end(&mut file_bytes).unwrap();
+
+            // Reuse the same vec for padding out data to 4k.
+        let mut padding_vec = vec![0; PAGE_SIZE_4K_USIZE];
+        let mut hasher = Sha384::new();
+        
+        // Deserialize the binary file into an IgvmFile instance
+        // An in-memory IGVM file that can be used to load a guest, or serialized to the binary format
+        let deserialized_binary_file = IgvmFile::new_from_binary(&file_bytes[..], None).unwrap();
+
+        let igvm_directive_header = deserialized_binary_file.directives();
+
+        let tdx_compatibility_mask = DEFAULT_COMPATIBILITY_MASK;
+        let mut parameter_area_table = std::collections::HashMap::new();
+
+        let mut measure_page = |gpa: u64, page_data: Option<&[u8]>| {
+            // Measure the page being added.
+            let page_add = TdxPageAdd {
+                operation: *b"MEM.PAGE.ADD\0\0\0\0",
+                gpa,
+                mbz: [0; 104],
+            };
+            hasher.update(page_add.as_bytes());
+
+            // Possibly measure the page contents in chunks.
+            if let Some(data) = page_data {
+                let data = match data.len() {
+                    0 => None,
+                    PAGE_SIZE_4K_USIZE => Some(data),
+                    _ if data.len() < PAGE_SIZE_4K_USIZE => {
+                        padding_vec.fill(0);
+                        padding_vec[..data.len()].copy_from_slice(data);
+                        Some(padding_vec.as_slice())
+                    }
+                    _ => {
+                        panic!("Unexpected data size");
+                    }
+                };
+
+                // Hash the contents of the 4K page, 256 bytes at a time.
+                for offset in (0..igvm_defs::PAGE_SIZE_4K).step_by(TDX_EXTEND_CHUNK_SIZE) {
+                    let mut mr_extend = TdxMrExtend {
+                        operation: *b"MR.EXTEND\0\0\0\0\0\0\0",
+                        gpa: gpa + offset,
+                        mbz: [0; 104],
+                        data: [0; TDX_EXTEND_CHUNK_SIZE],
+                    };
+
+                    // Copy in data for chunk if it exists.
+                    if let Some(data) = data {
+                        mr_extend.data.copy_from_slice(
+                            &data[offset as usize..offset as usize + TDX_EXTEND_CHUNK_SIZE],
+                        );
+                    }
+                    hasher.update(mr_extend.as_bytes());
+                }
+            };
+        };
+
+
+        // Loop over all the page data to build the digest
+        for header in igvm_directive_header {
+            // Skip headers that have compatibility masks that do not match TDX.
+            if header
+                .compatibility_mask()
+                .map(|mask| mask & tdx_compatibility_mask != tdx_compatibility_mask)
+                .unwrap_or(false)
+            {
+                continue;
+            }
+
+            match header {
+                igvm::IgvmDirectiveHeader::ParameterArea {
+                    number_of_bytes,
+                    parameter_area_index,
+                    initial_data: _,
+                } => {
+                    assert_eq!(
+                        parameter_area_table.contains_key(&parameter_area_index),
+                        false
+                    );
+                    assert_eq!(number_of_bytes % igvm_defs::PAGE_SIZE_4K, 0);
+                    parameter_area_table.insert(parameter_area_index, number_of_bytes);
+                }
+                igvm::IgvmDirectiveHeader::PageData {
+                    gpa,
+                    compatibility_mask,
+                    flags,
+                    data_type: _,
+                    data,
+                } => {
+                    assert_eq!(
+                        compatibility_mask & tdx_compatibility_mask,
+                        tdx_compatibility_mask
+                    );
+
+                    // Skip shared pages.
+                    if flags.shared() {
+                        continue;
+                    }
+
+                    // If data is unmeasured, only measure the GPA.
+                    let data = if flags.unmeasured() {
+                        None
+                    } else {
+                        Some(data.as_bytes())
+                    };
+
+                    measure_page(*gpa, data);
+                }
+
+                igvm::IgvmDirectiveHeader::ParameterInsert(param) => {
+                    assert_eq!(
+                        param.compatibility_mask & tdx_compatibility_mask,
+                        tdx_compatibility_mask
+                    );
+
+                    let parameter_area_size = parameter_area_table
+                        .get(&param.parameter_area_index)
+                        .unwrap_or_else(|| panic!("Invalid parameter area index"));
+
+                    for gpa in (param.gpa..param.gpa + *parameter_area_size).step_by(PAGE_SIZE_4K_USIZE)
+                    {
+                        measure_page(gpa, None);
+                    }
+                }
+                _ => {
+                    // Handle all other variants by ignoring them for now
+                }
+            }
+        }
+
+        let hash: [u8; SHA_384_OUTPUT_SIZE_BYTES] = hasher.finalize().into();
+        println!(
+            "mrtd {}",
+            hash.iter()
+                .map(|byte| format!("{:02x}", byte))
+                .collect::<String>()
+        );
+        self.mrtd.copy_from_slice(hash.as_slice());
+    }
+
+    pub fn build_mrtd(&mut self, raw_image_file: &mut File, image_format: &str, image_size: u64) {
+        if image_format == "tdvf" {
+            self.build_mrtd_tdvf(raw_image_file, image_size);
+        } else if image_format == "igvm" {
+            self.build_mrtd_igvm(raw_image_file, image_size);
+        } else {
+            panic!("Unsupported image format: {}", image_format);
+        }
     }
 
     pub fn build_rtmr_with_seperator(&mut self, seperator: u32) {
